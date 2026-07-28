@@ -13,7 +13,7 @@
     概览        吧信息 + 吧务列表（点某个吧务查 TA 的处理记录）
     处理记录    全吧最近或指定用户，合并删贴+封禁，
                 可按操作类型/吧务/被处理人分类（需 STOKEN）
-    用户发言    查某用户跨吧的回复/主题帖，可按贴吧分类（独立功能）
+    用户发言    查某用户跨吧的回复/主题帖，可按贴吧分类，附「查楼层」精确定位（独立功能）
 结果支持流式加载、文本搜索、排序、翻页、复制、下载 txt、导出网页。
 """
 
@@ -177,6 +177,59 @@ async def svc_overview(bduss="", stoken="", fname=None, **_):
             "bawu": roles,
             "bawu_total": len(getattr(bawu, "all", []) or []),
         }
+
+
+async def svc_locate(bduss="", stoken="", tid=None, pid=None, is_comment=False, max_pages=50, **_):
+    """按需定位一条回复/楼中楼在第几楼、第几页，并给出可精确跳转的链接。
+
+    楼层号不在搜索类接口的返回里，只能回帖里逐页扫描匹配 pid，故设扫描上限。
+    """
+    if tid is None or pid is None:
+        raise ServiceError("缺少 tid/pid。")
+    tid, pid = _to_int(tid, "tid"), _to_int(pid, "pid")
+    max_pages = min(_to_int(max_pages, "翻页数"), 50)  # 楼层页扫描上限，避免深帖跑太久
+    async with _client(bduss, stoken) as client:
+        deep_floors = []  # 楼中楼数超过内联的楼层，第一遍没命中时再深挖
+        pn = 1
+        while pn <= max_pages:
+            # 内联抓每层前 50 条楼中楼，覆盖绝大多数情况
+            posts = _check(
+                await client.get_posts(tid, pn, rn=30, with_comments=True, comment_rn=50),
+                "定位楼层",
+            )
+            for post in posts.objs:
+                if not is_comment and post.pid == pid:
+                    return {"found": True, "floor": post.floor, "page": pn,
+                            "url": f"https://tieba.baidu.com/p/{tid}?pid={pid}&cid=0#{pid}"}
+                if is_comment:
+                    for cm in post.comments:
+                        if cm.pid == pid:
+                            return {"found": True, "floor": post.floor, "page": pn,
+                                    "url": f"https://tieba.baidu.com/p/{tid}?pid={post.pid}&cid={pid}#{pid}"}
+                    if post.reply_num > len(post.comments):
+                        deep_floors.append((pn, post.pid, post.floor))
+            if not posts.has_more:
+                break
+            pn += 1
+
+        # 第二遍（仅楼中楼）：对楼中楼很多的楼层逐页翻 get_comments 深挖，带请求预算
+        if is_comment:
+            budget = 40
+            for fpage, ppid, floor in deep_floors:
+                cpn = 1
+                while cpn <= 200 and budget > 0:
+                    budget -= 1
+                    cs = _check(await client.get_comments(tid, ppid, cpn), "定位楼中楼")
+                    for cm in cs.objs:
+                        if cm.pid == pid:
+                            return {"found": True, "floor": floor, "page": fpage,
+                                    "url": f"https://tieba.baidu.com/p/{tid}?pid={ppid}&cid={pid}#{pid}"}
+                    if not cs.has_more:
+                        break
+                    cpn += 1
+                if budget <= 0:
+                    break
+        return {"found": False, "scanned": pn}
 
 
 # --- 流式接口（NDJSON）：逐页 yield，前端边收边渲染 ---
@@ -410,6 +463,7 @@ DEFAULTS = load_defaults()
 ROUTES = {
     "/api/me": svc_me,
     "/api/overview": svc_overview,
+    "/api/locate": svc_locate,
 }
 
 # 流式接口：NDJSON，逐页 yield chunk
@@ -909,7 +963,7 @@ const RENDER={
     match:r=>r.fname+" "+(r.text||"")+" "+(r.title||""),
     itemHTML:r=> r.kind==="thread"
       ? `<div class="row"><div class="meta"><span class="chip">${esc(r.fname)}</span><span class="tag2">主题帖</span><span class="spacer"></span><span>${esc(r.time)}</span><a href="${esc(r.link)}" target="_blank" rel="noopener">帖子 ↗</a></div><div class="rtext"><b>${esc(r.title)}</b></div><div class="stats">回复 ${r.reply_num} · 浏览 ${r.view_num}</div></div>`
-      : `<div class="row"><div class="meta"><span class="chip">${esc(r.fname)}</span>${r.is_comment?'<span class="tag">楼中楼</span>':""}<span class="spacer"></span><span>${esc(r.time)}</span><a href="${esc(r.link)}" target="_blank" rel="noopener">原帖 ↗</a></div><div class="rtext">${esc(r.text)}</div></div>`,
+      : `<div class="row"><div class="meta"><span class="chip">${esc(r.fname)}</span>${r.is_comment?'<span class="tag">楼中楼</span>':""}<span class="spacer"></span><span>${esc(r.time)}</span><button class="mini locbtn" data-tid="${r.tid}" data-pid="${r.pid}" data-c="${r.is_comment?1:0}">查楼层</button><a class="orig" href="${esc(r.link)}" target="_blank" rel="noopener">原帖 ↗</a></div><div class="rtext">${esc(r.text)}</div></div>`,
   },
 };
 const FLOW={
@@ -1060,6 +1114,18 @@ $$(".form").forEach(form=>form.onsubmit=async e=>{
       else runLogs({});
     } else await submit(kind, body);
   } finally{ btn.disabled=false; }
+});
+// 「查楼层」按需定位（事件委托，#rbody 常驻）
+$("#rbody").addEventListener("click",async e=>{
+  const b=e.target.closest(".locbtn"); if(!b||b.dataset.done)return;
+  b.disabled=true; b.textContent="查询中…";
+  try{
+    const res=await api("/api/locate",{tid:Number(b.dataset.tid),pid:Number(b.dataset.pid),is_comment:b.dataset.c==="1"});
+    if(res.found){
+      b.textContent=`第 ${res.floor} 楼 · 第 ${res.page} 页`; b.classList.add("hit"); b.dataset.done=1;
+      const a=b.parentElement.querySelector("a.orig"); if(a)a.href=res.url;
+    }else{ b.textContent="未定位到"; b.title="帖子里找不到这条：可能已被删除/折叠，或在扫描范围外（超 50 页的深帖）"; b.disabled=false; }
+  }catch(err){ b.textContent="查询失败"; b.disabled=false; }
 });
 $("#search").oninput=e=>{query=e.target.value;page=1;applyView()};
 // 分类可搜索下拉
